@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Background file scan and in-place XOR encryption demo"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Scan new files and encrypt scan.to.enc files"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ScanToEnc"
+    }
+  ]
+}
