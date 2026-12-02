@@ -39,3 +39,5 @@ Thumbs.db
 # hvigor build metadata
 .hvigor/
 .cxx/
+# Local agent/session state
+.omp/

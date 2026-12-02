@@ -5,6 +5,7 @@ import { fileIo, Watcher, WatchEvent } from '@kit.CoreFileKit';
 import { fileGuard } from '@kit.EnterpriseDataGuardKit';
 import { virusRemediation } from '@kit.EnterpriseThreatProtectionKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { runFdChildEncrypt } from 'libfdtest.so';
 import { xorFileInPlace, xorBetweenFds } from './XorCipher';
 
 const DOMAIN: number = 0xF001;
@@ -12,6 +13,8 @@ const TAG: string = 'ScanToEnc';
 
 /** Files whose lower-cased basename contains this marker are encrypted. */
 export const FILE_MARKER: string = 'scan.to.enc';
+/** Files matching this marker are encrypted by the forked child via IPC-passed fds. */
+export const CHILD_MARKER: string = 'scan.to.encchild';
 /** Do not touch a file until it has not been modified for this long (ms). */
 const STABLE_MS: number = 1500;
 const POLL_MS: number = 3000;
@@ -776,8 +779,17 @@ export class ScanEngine {
     return base.toLowerCase().includes(FILE_MARKER);
   }
 
+  private childMatches(path: string): boolean {
+    const base = path.substring(path.lastIndexOf('/') + 1);
+    return base.toLowerCase().includes(CHILD_MARKER);
+  }
+
   private async maybeEncrypt(path: string, reason: string): Promise<void> {
     if (this.paused || !this.nameMatches(path) || this.processing.has(path)) {
+      return;
+    }
+    if (this.childMatches(path)) {
+      await this.maybeEncryptViaChild(path, reason);
       return;
     }
     let stat: fileIo.Stat;
@@ -823,6 +835,118 @@ export class ScanEngine {
     } catch (e) {
       this.log(`加密失败 ${path}: ${this.errMsg(e)}`);
     } finally {
+      this.processing.delete(path);
+    }
+  }
+
+  /**
+   * `scan.to.encchild` path: open read/write fds, pass them to the forked child over
+   * SCM_RIGHTS, and let the child perform the full-file XOR. Own-sandbox paths use
+   * fileIo fds; physical paths of other apps use Threat read fd + Data Guard write fd.
+   */
+  private async maybeEncryptViaChild(path: string, reason: string): Promise<void> {
+    if (this.paused || !this.childMatches(path) || this.processing.has(path)) {
+      return;
+    }
+    this.processing.add(path);
+    let readFd: number = -1;
+    let writeFd: number = -1;
+    try {
+      let size: number = -1;
+      let mtime: number = 0;
+      let kitRoute: boolean = false;
+      let statFailed: boolean = false;
+      try {
+        const stat = fileIo.statSync(path);
+        if (!stat.isFile()) {
+          return;
+        }
+        size = stat.size;
+        mtime = stat.mtime;
+      } catch (e) {
+        statFailed = true;
+      }
+
+      if (statFailed) {
+        const guard = this.guard;
+        if (guard === null) {
+          this.log(`无法访问文件且 FileGuard 不可用: ${path}`);
+          return;
+        }
+        kitRoute = true;
+        const physical = this.toPhysicalPath(path);
+        readFd = await this.withTimeout(virusRemediation.openFile(physical),
+          THREAT_OPEN_TIMEOUT_MS, 'openFile');
+        const fdStat = fileIo.statSync(readFd);
+        if (!fdStat.isFile()) {
+          return;
+        }
+        size = fdStat.size;
+        mtime = fdStat.mtime;
+      }
+
+      if (size <= 0) {
+        this.log(`空文件跳过(子进程) ${path}`);
+        return;
+      }
+      const record = this.records.get(path);
+      if (record !== undefined && record.size === size && record.mtime === mtime) {
+        return;
+      }
+      const ageMs = Date.now() - mtime * 1000;
+      if (ageMs < STABLE_MS) {
+        this.log(`等待文件稳定(子进程) ${path} (age=${ageMs}ms)`);
+        return;
+      }
+
+      if (kitRoute) {
+        const guard = this.guard;
+        if (guard === null) {
+          return;
+        }
+        writeFd = await this.withTimeout(guard.openFileWrite(this.toPhysicalPath(path)),
+          THREAT_OPEN_TIMEOUT_MS, 'openFileWrite');
+      } else {
+        readFd = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY).fd;
+        writeFd = fileIo.openSync(path, fileIo.OpenMode.WRITE_ONLY).fd;
+      }
+
+      const result: string = runFdChildEncrypt(readFd, writeFd, size, path);
+      const ok: boolean = result.includes('stage=5') && result.includes('exit=0') &&
+        !result.includes('timeout=1') &&
+        result.includes(`read=${size} `) && result.includes(`write=${size} `);
+      if (!ok) {
+        this.log(`子进程加密未完成(${reason}) ${path}: ${result}`);
+        return;
+      }
+      const newStat = fileIo.statSync(writeFd);
+      const newRecord: EncryptedRecord = {
+        path: path,
+        size: newStat.size,
+        mtime: newStat.mtime,
+        encryptedAt: Date.now()
+      };
+      this.records.set(path, newRecord);
+      this.saveState();
+      this.encryptedTotal++;
+      this.log(`子进程 XOR 加密(${reason}) ${path} size=${size} result=${result}`);
+    } catch (e) {
+      this.log(`子进程加密失败 ${path}: ${this.errMsg(e)}`);
+    } finally {
+      if (readFd >= 0) {
+        try {
+          fileIo.closeSync(readFd);
+        } catch (e) {
+          this.log(`关闭子进程读 fd 失败: ${this.errMsg(e)}`);
+        }
+      }
+      if (writeFd >= 0) {
+        try {
+          fileIo.closeSync(writeFd);
+        } catch (e) {
+          this.log(`关闭子进程写 fd 失败: ${this.errMsg(e)}`);
+        }
+      }
       this.processing.delete(path);
     }
   }

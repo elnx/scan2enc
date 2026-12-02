@@ -1,4 +1,4 @@
-import { scanEngine, FILE_MARKER } from '../util/ScanEngine';
+import { scanEngine, FILE_MARKER, CHILD_MARKER } from '../util/ScanEngine';
 
 const REFRESH_MS: number = 1000;
 
@@ -109,7 +109,7 @@ struct Index {
         .fontFamily('HarmonyHeiTi')
         .width('100%')
 
-      Text(`后台监控 + 扫描新落盘文件；文件名包含 "${FILE_MARKER}" 时用 XOR 就地加密`)
+      Text(`后台监控 + 扫描新落盘文件；文件名包含 "${CHILD_MARKER}" 时由子进程通过 fd 加密，包含 "${FILE_MARKER}" 时本地加密`)
         .fontSize(13)
         .fontColor('#666666')
         .fontFamily('HarmonyHeiTi')

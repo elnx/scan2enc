@@ -5,5 +5,8 @@
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {},
+  "devDependencies": {
+    "libfdtest.so": "file:./src/main/cpp/types/libfdtest"
+  }
 }
